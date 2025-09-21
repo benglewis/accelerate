@@ -85,6 +85,7 @@ setup(
         "packaging>=20.0",
         "psutil",
         "pyyaml",
+        "typing_extensions>=4.5.0",
         "torch>=2.0.0",
         "huggingface_hub>=0.21.0",
         "safetensors>=0.4.3",
