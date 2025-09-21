@@ -17,14 +17,15 @@ A collection of utilities for ensuring that training can always occur. Heavily i
 [toma](https://github.com/BlackHC/toma) library.
 """
 
-import functools
 import gc
 import importlib
 import inspect
 import warnings
+from typing import Callable, Optional, TypeVar, Union, overload
 
 import torch
 from packaging import version
+from typing_extensions import Concatenate, ParamSpec
 
 from .imports import (
     is_cuda_available,
@@ -38,6 +39,34 @@ from .imports import (
     is_xpu_available,
 )
 from .versions import compare_versions
+
+
+ReturnType = TypeVar("ReturnType")
+Parameters = ParamSpec("Parameters")
+ReduceBatchSizeCallable = Callable[[], int]
+
+BatchFunction = Callable[Concatenate[int, Parameters], ReturnType]
+DecoratedFunction = Callable[Parameters, ReturnType]
+
+
+@overload
+def find_executable_batch_size(
+    function: None = ...,
+    *,
+    starting_batch_size: int = 128,
+    reduce_batch_size_fn: Optional[ReduceBatchSizeCallable] = None,
+) -> Callable[[BatchFunction], DecoratedFunction]:
+    ...
+
+
+@overload
+def find_executable_batch_size(
+    function: BatchFunction,
+    *,
+    starting_batch_size: int = 128,
+    reduce_batch_size_fn: Optional[ReduceBatchSizeCallable] = None,
+) -> DecoratedFunction:
+    ...
 
 
 def clear_device_cache(garbage_collection=False):
@@ -117,8 +146,11 @@ def should_reduce_batch_size(exception: Exception) -> bool:
 
 
 def find_executable_batch_size(
-    function: callable = None, starting_batch_size: int = 128, reduce_batch_size_fn: callable = None
-):
+    function: Optional[BatchFunction] = None,
+    *,
+    starting_batch_size: int = 128,
+    reduce_batch_size_fn: Optional[ReduceBatchSizeCallable] = None,
+) -> Union[Callable[[BatchFunction], DecoratedFunction], DecoratedFunction]:
     """
     A basic decorator that will try to execute `function`. If it fails from exceptions related to out-of-memory or
     CUDNN, the batch size is multiplied by 0.9 and passed to `function`
@@ -146,17 +178,28 @@ def find_executable_batch_size(
     ```
     """
     if function is None:
-        return functools.partial(find_executable_batch_size, starting_batch_size=starting_batch_size)
+        def wrapper(inner_function: BatchFunction) -> DecoratedFunction:
+            return find_executable_batch_size(
+                inner_function,
+                starting_batch_size=starting_batch_size,
+                reduce_batch_size_fn=reduce_batch_size_fn,
+            )
+
+        return wrapper
 
     batch_size = starting_batch_size
     if reduce_batch_size_fn is None:
 
-        def reduce_batch_size_fn():
+        def default_reduce_batch_size_fn() -> int:
             nonlocal batch_size
             batch_size = int(batch_size * 0.9)
             return batch_size
 
-    def decorator(*args, **kwargs):
+        reduce_batch_size_function: ReduceBatchSizeCallable = default_reduce_batch_size_fn
+    else:
+        reduce_batch_size_function = reduce_batch_size_fn
+
+    def decorator(*args: Parameters.args, **kwargs: Parameters.kwargs):
         nonlocal batch_size
         clear_device_cache(garbage_collection=True)
         params = list(inspect.signature(function).parameters.keys())
@@ -172,14 +215,15 @@ def find_executable_batch_size(
                 raise RuntimeError("No executable batch size found, reached zero.")
             try:
                 return function(batch_size, *args, **kwargs)
-            except Exception as e:
-                if should_reduce_batch_size(e):
+            except Exception as error:
+                if should_reduce_batch_size(error):
                     clear_device_cache(garbage_collection=True)
-                    batch_size = reduce_batch_size_fn()
+                    batch_size = reduce_batch_size_function()
                 else:
                     raise
 
-    return decorator
+    decorated_function: DecoratedFunction = decorator
+    return decorated_function
 
 
 def get_xpu_available_memory(device_index: int):
